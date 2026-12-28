@@ -6,6 +6,7 @@ remote offers: the Galaxy v3 views merge the upstream metadata into the local on
 app downloads a missing tarball, saves it and adds it to the repository.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -61,6 +62,15 @@ def _read_json(path):
         os.unlink(path)
 
 
+def _close_session(remote, downloader):
+    """Close the connections of a synchronous download, which nothing else does."""
+    session = getattr(downloader, "session", None)  # a file:// download has none
+    if session:
+        asyncio.get_event_loop().run_until_complete(session.close())
+        # A closed session cannot be used again: the next download needs a new factory.
+        remote.__dict__.pop("download_factory", None)
+
+
 def _fetch_json(remote, url):
     """
     Return the parsed upstream document, or None if there is none.
@@ -82,6 +92,8 @@ def _fetch_json(remote, url):
     except Exception as exc:
         log.warning("Pull-through: cannot read %s: %s", url, exc)
         return cached[1] if cached else None
+    finally:
+        _close_session(remote, downloader)
 
     cache.set(key, (time.time(), data), STALE_SECONDS)
     return data
