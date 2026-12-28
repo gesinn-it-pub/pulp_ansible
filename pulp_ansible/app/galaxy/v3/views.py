@@ -1,6 +1,7 @@
 import base64
 import re
 from datetime import datetime
+from functools import cached_property
 from gettext import gettext as _
 
 import semantic_version
@@ -59,11 +60,13 @@ from pulp_ansible.app.models import (
     Collection,
     CollectionDownloadCount,
     CollectionImport,
+    CollectionRemote,
     CollectionVersion,
     CollectionVersionMark,
     CollectionVersionSignature,
     DownloadLog,
 )
+from pulp_ansible.app.pull_through import get_collection, get_version, get_versions
 from pulp_ansible.app.serializers import (
     AnsibleNamespaceMetadataSerializer,
     CollectionImportDetailSerializer,
@@ -148,6 +151,24 @@ class AnsibleDistributionMixin:
             return self._repo
         self._repo_version
         return self._repo
+
+    @cached_property
+    def _pull_through_remote(self):
+        """Returns the remote of a distribution that does pull-through caching, else None."""
+        distro = get_object_or_404(
+            Distribution.objects.select_related("remote"),
+            base_path=self.kwargs["distro_base_path"],
+            pulp_domain=get_domain_pk(),
+        )
+        remote = distro.remote.cast() if distro.remote else None
+        return remote if isinstance(remote, CollectionRemote) else None
+
+    def _pull_through_url(self, view, **kwargs):
+        """Returns the path of a view of this distribution."""
+        ctx = {"distro_base_path": self.kwargs["distro_base_path"]}
+        if DOMAIN_ENABLED:
+            ctx["pulp_domain"] = get_domain().name
+        return reverse(settings.ANSIBLE_URL_NAMESPACE + view, kwargs={**ctx, **kwargs})
 
     @property
     def _distro_content(self):
@@ -350,6 +371,36 @@ class CollectionViewSet(
         )
 
         return qs
+
+    def retrieve(self, request, *args, **kwargs):
+        """
+        Returns a Collection, taking upstream into account for pull-through caching.
+        """
+        remote = self._pull_through_remote
+        namespace, name = kwargs["namespace"], kwargs["name"]
+        upstream = remote and get_collection(remote, namespace, name)
+        if not upstream:
+            return super().retrieve(request, *args, **kwargs)
+
+        names = {"namespace": namespace, "name": name}
+        highest = upstream["highest_version"]["version"]
+        local = self.get_queryset().filter(**names).first()
+        if local:
+            highest = max(highest, local.highest_version, key=semantic_version.Version)
+        return Response(
+            {
+                **upstream,
+                "href": self._pull_through_url("collections-detail", **names),
+                "versions_url": self._pull_through_url("collection-versions-list", **names),
+                "highest_version": {
+                    "version": highest,
+                    "href": self._pull_through_url(
+                        "collection-versions-detail", version=highest, **names
+                    ),
+                },
+                "download_count": 0,
+            }
+        )
 
     def get_object(self):
         """
@@ -927,6 +978,9 @@ class CollectionVersionViewSet(
         Returns paginated CollectionVersions list.
         """
 
+        if self._pull_through_remote:
+            return self._pull_through_list(**kwargs)
+
         # there are too many potential permutations of query params to be able
         # to cache all of them, so this will only cache queries that stick to
         # limit/offset params, which the ansible-galaxy client uses
@@ -983,10 +1037,72 @@ class CollectionVersionViewSet(
         serializer = self.get_list_serializer(queryset, many=True, context=context)
         return Response(serializer.data)
 
+    def _pull_through_list(self, namespace, name, **kwargs):
+        """
+        Returns the paginated list of the local and the upstream versions.
+        """
+        local = self.get_queryset().only(
+            "pk",
+            "content_ptr_id",
+            "namespace",
+            "name",
+            "version",
+            "pulp_created",
+            "pulp_last_updated",
+            "requires_ansible",
+            "collection",
+        )
+        context = self.get_serializer_context()
+        entries = self.get_list_serializer(local, many=True, context=context).data
+        versions = {entry["version"]: entry for entry in entries}
+        for entry in get_versions(self._pull_through_remote, namespace, name):
+            if entry["version"] not in versions:
+                href = self._pull_through_url(
+                    "collection-versions-detail",
+                    namespace=namespace,
+                    name=name,
+                    version=entry["version"],
+                )
+                versions[entry["version"]] = {**entry, "href": href, "marks": []}
+
+        ordered = sorted(versions, key=semantic_version.Version, reverse=True)
+        page = self.paginate_queryset([versions[version] for version in ordered])
+        return Response(self.paginator.get_paginated_data(page))
+
+    def _pull_through_retrieve(self, namespace, name, version, **kwargs):
+        """
+        Returns the upstream metadata of a version that is not in the repository yet.
+        """
+        data = get_version(self._pull_through_remote, namespace, name, version)
+        if not data:
+            raise NotFound()
+
+        names = {"namespace": namespace, "name": name}
+        filename = f"{namespace}-{name}-{version}.tar.gz"
+        download_path = self._pull_through_url("collection-artifact-download", filename=filename)
+        return Response(
+            {
+                **data,
+                "href": self._pull_through_url(
+                    "collection-versions-detail", version=version, **names
+                ),
+                "download_url": settings.ANSIBLE_API_HOSTNAME.strip("/") + download_path,
+                "collection": {
+                    **data["collection"],
+                    "href": self._pull_through_url("collections-detail", **names),
+                },
+                "marks": [],
+            }
+        )
+
     def retrieve(self, request, *args, **kwargs):
         """
         Returns a CollectionVersion object.
         """
+        if self._pull_through_remote:
+            if not self.get_queryset().filter(version=kwargs["version"]).exists():
+                return self._pull_through_retrieve(**kwargs)
+
         repo_version = self._repository_version
         # the contents of a repo version can be cached without worry because repo
         # versions are immutable

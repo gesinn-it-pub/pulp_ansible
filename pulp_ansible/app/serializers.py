@@ -376,6 +376,13 @@ class AnsibleDistributionSerializer(DistributionSerializer):
     repository_version = RepositoryVersionRelatedField(
         required=False, help_text=_("RepositoryVersion to be served"), allow_null=True
     )
+    remote = DetailRelatedField(
+        required=False,
+        help_text=_("Collection remote for pull-through caching."),
+        view_name_pattern=r"remotes(-.*/.*)?-detail",
+        queryset=CollectionRemote.objects.all(),
+        allow_null=True,
+    )
 
     def get_client_url(self, obj) -> str:
         hostname = settings.ANSIBLE_API_HOSTNAME
@@ -390,6 +397,7 @@ class AnsibleDistributionSerializer(DistributionSerializer):
         fields = tuple(f for f in DistributionSerializer.Meta.fields if f != "base_url") + (
             "client_url",
             "repository_version",
+            "remote",
         )
         model = AnsibleDistribution
 

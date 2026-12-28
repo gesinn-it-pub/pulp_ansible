@@ -35,6 +35,7 @@ from pulpcore.plugin.repo_version_utils import remove_duplicates, validate_repo_
 from pulpcore.plugin.util import get_domain_pk
 
 from .downloaders import AnsibleDownloaderFactory
+from .pull_through import artifact_url, read_collection_tarball
 from .utils import get_collection_deferred_fields
 
 log = getLogger(__name__)
@@ -217,6 +218,21 @@ class CollectionVersion(Content):
         return "{namespace}-{name}-{version}.tar.gz".format(
             namespace=self.namespace, name=self.name, version=self.version
         )
+
+    @staticmethod
+    def init_from_artifact_and_relative_path(artifact, relative_path):
+        """Build the unsaved content of a tarball downloaded through pull-through caching."""
+        with artifact.file.open() as file_obj:
+            fields = read_collection_tarball(file_obj)
+        collection_version = CollectionVersion(sha256=artifact.sha256, **fields)
+        if collection_version.relative_path != relative_path:
+            raise ValueError(
+                f"Upstream served {collection_version.relative_path} as {relative_path}"
+            )
+        collection_version.collection, _ = Collection.objects.get_or_create(
+            namespace=collection_version.namespace, name=collection_version.name
+        )
+        return collection_version
 
     def __str__(self):
         """Return a representation."""
@@ -441,6 +457,14 @@ class CollectionRemote(Remote, AutoAddObjPermsMixin):
         """
         return AnsibleDownloaderFactory(self)
 
+    def get_remote_artifact_url(self, relative_path=None, request=None):
+        """Get the upstream URL of a tarball, for the pull-through caching of the content app."""
+        return artifact_url(self, relative_path or "")
+
+    def get_remote_artifact_content_type(self, relative_path=None):
+        """Return the content type that is saved for a path."""
+        return CollectionVersion if artifact_url(self, relative_path or "") else None
+
     @hook(
         AFTER_UPDATE,
         when_any=[
@@ -506,6 +530,7 @@ class AnsibleRepository(Repository, AutoAddObjPermsMixin):
     """
 
     TYPE = "ansible"
+    PULL_THROUGH_SUPPORTED = True
     CONTENT_TYPES = [
         Role,
         CollectionVersion,
