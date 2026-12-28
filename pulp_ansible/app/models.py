@@ -35,7 +35,7 @@ from pulpcore.plugin.repo_version_utils import remove_duplicates, validate_repo_
 from pulpcore.plugin.util import get_domain_pk
 
 from .downloaders import AnsibleDownloaderFactory
-from .pull_through import artifact_url, read_collection_tarball
+from .pull_through import artifact_url, read_collection_tarball, verify_download
 from .utils import get_collection_deferred_fields
 
 log = getLogger(__name__)
@@ -456,6 +456,15 @@ class CollectionRemote(Remote, AutoAddObjPermsMixin):
 
         """
         return AnsibleDownloaderFactory(self)
+
+    def get_downloader(self, remote_artifact=None, url=None, download_factory=None, **kwargs):
+        """Verify pull-through downloads against the checksum that upstream announces."""
+        downloader = super().get_downloader(
+            remote_artifact=remote_artifact, url=url, download_factory=download_factory, **kwargs
+        )
+        if remote_artifact:
+            verify_download(downloader, self, remote_artifact)
+        return downloader
 
     def get_remote_artifact_url(self, relative_path=None, request=None):
         """Get the upstream URL of a tarball, for the pull-through caching of the content app."""

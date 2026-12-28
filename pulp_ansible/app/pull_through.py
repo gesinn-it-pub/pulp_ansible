@@ -8,12 +8,14 @@ app downloads a missing tarball, saves it and adds it to the repository.
 
 import json
 import logging
+import os
 import re
 import tarfile
 import time
 from urllib.parse import urljoin
 
 import yaml
+from aiohttp.web import HTTPBadGateway
 from django.core.cache import cache
 
 log = logging.getLogger(__name__)
@@ -25,7 +27,9 @@ STALE_SECONDS = 7 * 24 * 3600
 
 NAME = r"[A-Za-z0-9_]+"
 VERSION = r"[A-Za-z0-9_.+-]+"
-ARTIFACT_FILENAME = re.compile(rf"{NAME}-{NAME}-{VERSION}\.tar\.gz")
+ARTIFACT_FILENAME = re.compile(
+    rf"(?P<namespace>{NAME})-(?P<name>{NAME})-(?P<version>{VERSION})\.tar\.gz"
+)
 
 
 def collections_root(remote):
@@ -48,6 +52,15 @@ def artifact_url(remote, filename):
     return collections_root(remote) + "artifacts/" + filename
 
 
+def _read_json(path):
+    """Return the content of a downloaded document and remove the download."""
+    try:
+        with open(path) as fp:
+            return json.load(fp)
+    finally:
+        os.unlink(path)
+
+
 def _fetch_json(remote, url):
     """
     Return the parsed upstream document, or None if there is none.
@@ -63,8 +76,7 @@ def _fetch_json(remote, url):
     # A client is waiting: fail fast and fall back to what is known.
     downloader.max_retries = 0
     try:
-        with open(downloader.fetch().path) as fp:
-            data = json.load(fp)
+        data = _read_json(downloader.fetch().path)
     except FileNotFoundError:
         data = None
     except Exception as exc:
@@ -73,6 +85,38 @@ def _fetch_json(remote, url):
 
     cache.set(key, (time.time(), data), STALE_SECONDS)
     return data
+
+
+def verify_download(downloader, remote, remote_artifact):
+    """
+    Let a tarball download fail unless it has the checksum that upstream announces.
+
+    Only pull-through downloads lack a checksum: a sync stores it with the RemoteArtifact. The
+    content app builds the downloader synchronously, so upstream is asked when the download starts.
+    """
+    root = collections_root(remote) + "artifacts/"
+    if remote_artifact.sha256 or not remote_artifact.url.startswith(root):
+        return
+    filename = remote_artifact.url.removeprefix(root)
+    match = ARTIFACT_FILENAME.fullmatch(filename)
+    if not match:
+        return
+    url = _index_url(remote, match["namespace"], match["name"], "versions", match["version"])
+    run = downloader.run
+
+    async def run_verified(extra_data=None):
+        try:
+            result = await remote.get_downloader(url=url).run()
+            sha256 = _read_json(result.path)["artifact"]["sha256"]
+        except Exception as exc:
+            log.warning("Pull-through: no checksum for %s: %s", filename, exc)
+            raise HTTPBadGateway(reason="Upstream does not announce the checksum of the file")
+        # The expected digest of the downloader is checked, the one of the RemoteArtifact saved.
+        remote_artifact.sha256 = sha256
+        downloader.expected_digests = {"sha256": sha256}
+        return await run(extra_data=extra_data)
+
+    downloader.run = run_verified
 
 
 def _index_url(remote, namespace, name, *parts):
